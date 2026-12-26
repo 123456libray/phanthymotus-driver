@@ -1,6 +1,5 @@
-"""M20 Pro navigation and direct docking controller. Native writes are serialized."""
+"""M20 Pro reflector-relative direct docking controller (no map goal)."""
 import json
-import math
 import threading
 import time
 
@@ -12,42 +11,18 @@ class Rejected(RuntimeError):
     pass
 
 
-def parameters(args):
-    def integer(key, default, low, high):
-        value = args.get(key, default)
-        if type(value) is not int or not low <= value <= high:
-            raise ValueError(key)
-        return value
-
-    def coordinate(key, default=None):
-        value = args.get(key, default)
-        if type(value) not in (int, float) or not math.isfinite(value):
-            raise ValueError(key)
-        return value
-
-    gait = args.get("gait", "agile_flat")
-    if gait not in ("agile_flat", "agile_stairs"):
-        raise ValueError("gait")
-    goal = dict(Value=0, PointInfo=3, MapID=integer("map_id", 0, 0, 2147483647),
-                PosX=coordinate("x"), PosY=coordinate("y"), PosZ=coordinate("z", 0),
-                AngleYaw=coordinate("yaw"), Speed=integer("speed", 0, 0, 2),
-                Gait=0x3002 if gait == "agile_flat" else 0x3003,
-                Manner=0, ObsMode=0, NavMode=1)
-    return goal, integer("timeout", 180, 5, 1800), integer("retries", 0, 0, 3)
-
-
 class AutoCharge:
     def __init__(self, nodes, config, namespace, clock=time.monotonic):
         self.nodes, self.clock = nodes, clock
         self.sign = config.get("current_sign")
         self.enabled = config.get("enabled") is True
         self.topic = f"/{namespace}/lynx_m20/auto_charge/state"
-        self.lock = threading.RLock()
+        self.lock = getattr(nodes, "_charge_controller_lock", threading.RLock())
         self.done = threading.Event()
         self.estop = threading.Event()
         self.ready = self.busy = False
         self.phase = "idle"
-        self.mode = None
+        self.mode = "direct"
         self.submitted_at = None
         self.error = None
         self.raw = {}
@@ -56,18 +31,13 @@ class AutoCharge:
         self.worker = self.publisher = None
 
     def get_tool(self):
-        fields = {k: {"type": "number"} for k in ("x", "y", "z", "yaw")}
-        fields.update(gait={"type": "string", "enum": ["agile_flat", "agile_stairs"]})
-        for k, low, high in (("speed", 0, 2), ("map_id", 0, 2147483647),
-                             ("timeout", 5, 1800), ("retries", 0, 3)):
-            fields[k] = {"type": "integer", "minimum": low, "maximum": high}
-        return tool("auto_charge", "actuator", "M20 Pro autonomous docking",
-                    action_schema({"start": (list(fields), "Navigate to dock (x,y,yaw required)"),
-                                   "dock": (["confirm_at_dock", "timeout"], "Direct dock: operator confirms stationary at dock, clear area and exclusive control"),
-                                   "cancel": ([], "Cancel the active route and exit dock if needed"),
+        return tool("auto_charge", "actuator", "M20 Pro reflector-relative direct docking",
+                    action_schema({"dock": (["confirm_at_dock", "timeout"], "Direct dock: onsite operator confirms dock proximity, clear path and exclusive control"),
+                                   "cancel": ([], "Exit direct dock if safe"),
                                    "reset": (["confirm"], "Force charging reset"),
                                    "status": ([], "Read phase and evidence ages")},
-                                  {**fields, "confirm": {"type": "boolean"},
+                                  {"timeout": {"type": "integer", "minimum": 5, "maximum": 1800},
+                                   "confirm": {"type": "boolean"},
                                    "confirm_at_dock": {"type": "boolean"}}),
                     topic_out=[{"topic": self.topic, "format": "data/json"}])
 
@@ -93,12 +63,8 @@ class AutoCharge:
         self.done.set()
         with self.lock:
             self.ready = False
-            if self.phase in ("retry", "navigating", "docking", "verifying"):
-                if self.mode == "direct":
-                    # Shutdown is not permission to cause a new physical motion.
-                    self.phase, self.error = "unknown", "shutdown: check dock onsite"
-                else:
-                    self.cancel("shutdown")
+            if self.phase in ("docking", "verifying"):
+                self.phase, self.error = "unknown", "shutdown: check dock onsite"
         if self.worker:
             self.worker.join()
 
@@ -121,7 +87,7 @@ class AutoCharge:
             raise ValueError("invalid result code")
         if any(codes):
             raise Rejected(f"{typ}/{cmd}: {codes}")
-        if typ not in (1002, 1007) and not codes:
+        if not codes:
             raise ValueError("missing acknowledgement")
         return data
 
@@ -140,15 +106,14 @@ class AutoCharge:
         return self.pushed(1002, 6)["BasicStatus"]
 
     def charge(self):
-        value = (self.basic() if self.mode == "direct" else self.read(1002, 6)["BasicStatus"])["Charge"]
+        value = self.basic()["Charge"]
         if type(value) is not int or value not in range(6):
             raise ValueError("invalid Charge")
         return value
 
     def navigation(self):
-        value = (self.pushed(1002, 7)["NavStatus"]["Status"] if self.mode == "direct"
-                 else self.read(1007, 1)["Status"])
-        if type(value) is not int or value not in range(5):
+        value = self.pushed(1002, 7)["NavStatus"]["Status"]
+        if type(value) is not int or value not in (0, 1, 2, 3, 4, 5, 255):
             raise ValueError("invalid Status")
         return value
 
@@ -179,55 +144,26 @@ class AutoCharge:
             # issue a blind exit, or release the local chassis guard.
             self.phase, self.error = "unknown", str(exc)
 
-    def submit(self):
-        if self.navigation() != 0 or self.charge() != 0:
-            raise RuntimeError("native controller not idle")
-        if self.clock() >= self.deadline:
-            self.phase, self.busy = "timeout", False
-            return
-        if self.estop.is_set() or self.done.is_set():
-            raise RuntimeError("stopped")
-        self.attempt += 1
-        self.phase, self.busy, self.error = "navigating", True, None
-        self.sample = None, []
-        try:
-            self.read(1003, 1, self.goal)
-        except Rejected as exc:
-            self.error = str(exc)
-            self.busy = self.attempt <= self.retries
-            self.phase = "retry" if self.busy else "failed"
-
     def cancel(self, reason):
-        if self.phase == "retry":
-            self.phase, self.busy = reason, False
-            return
         try:
-            if self.mode == "direct":
-                # No navigation cancel for a reflector-relative session. Never move an
-                # E-stopped machine or interfere with another navigation session.
-                if self.estop.is_set() or self.navigation() != 0:
-                    raise RuntimeError("unsafe direct cancellation; check onsite")
-                basic = self.basic()
-                if type(basic.get("HES")) is not int or basic["HES"] != 0:
-                    raise RuntimeError("E-stop active or unknown")
-                charge = basic.get("Charge")
-                if type(charge) is not int or charge not in range(6):
-                    raise ValueError("invalid Charge")
-                if self.raw["1002/6"][0] <= self.submitted_at:
-                    raise RuntimeError("no fresh post-start dock status")
-                if charge == 0:
-                    raise RuntimeError("idle report cannot confirm pending direct start cancelled")
-            else:
-                self.read(1004, 1)
-                charge = self.charge()
+            if self.estop.is_set() or self.navigation() != 0:
+                raise RuntimeError("unsafe direct cancellation; check onsite")
+            basic = self.basic()
+            if type(basic.get("HES")) is not int or basic["HES"] != 0:
+                raise RuntimeError("E-stop active or unknown")
+            charge = basic.get("Charge")
+            if type(charge) is not int or charge not in range(6):
+                raise ValueError("invalid Charge")
+            if self.submitted_at is None or self.raw["1002/6"][0] <= self.submitted_at:
+                raise RuntimeError("no fresh post-start dock status")
+            if charge == 0:
+                raise RuntimeError("idle report cannot confirm pending direct start cancelled")
             if charge in (1, 2):
                 self.read(2, 24, {"Charge": 0})
-            elif charge not in (0, 3):
+            elif charge != 3:
                 raise RuntimeError("unknown dock condition")
-            self.phase = reason
-            if self.mode == "direct":
-                self.submitted_at = self.clock()  # require a new push after exit
-            self.busy = True
+            self.phase, self.busy = reason, True
+            self.submitted_at = self.clock()
         except Exception as exc:
             self.phase, self.busy = "unknown", True
             self.error = f"{self.error or reason}: cancel failed: {exc}"
@@ -241,7 +177,7 @@ class AutoCharge:
             try:
                 if self.phase in ("cancelled_request", "timeout", "reset_request", "failed", "shutdown"):
                     if self.navigation() == 0 and self.charge() == 0:
-                        if self.mode == "direct" and self.raw["1002/6"][0] <= self.submitted_at:
+                        if self.raw["1002/6"][0] <= self.submitted_at:
                             return
                         self.busy = False
                         if self.phase in ("cancelled_request", "reset_request"):
@@ -250,23 +186,17 @@ class AutoCharge:
                 if self.phase not in ("charging", "ended", "evidence_lost") and self.clock() >= self.deadline:
                     self.cancel("timeout")
                     return
-                if self.phase == "retry":
-                    self.submit()
-                    return
                 nav = self.navigation()
-                if self.mode == "direct":
-                    basic = self.basic()
-                    if (nav != 0 or type(basic.get("HES")) is not int or basic["HES"] != 0
-                            or type(basic.get("ControlUsageMode")) is not int
-                            or basic["ControlUsageMode"] not in (0, 1)):
-                        raise RuntimeError("external navigation, mode change or E-stop during direct docking")
-                    charge = basic.get("Charge")
-                    if type(charge) is not int or charge not in range(6):
-                        raise ValueError("invalid Charge")
-                    if self.raw["1002/6"][0] <= self.submitted_at:
-                        return  # wait for a post-submission push, not the old idle report
-                else:
-                    charge = self.charge()
+                basic = self.basic()
+                if (nav != 0 or type(basic.get("HES")) is not int or basic["HES"] != 0
+                        or type(basic.get("ControlUsageMode")) is not int
+                        or basic["ControlUsageMode"] not in (0, 1)):
+                    raise RuntimeError("external navigation, mode change or E-stop during direct docking")
+                charge = basic.get("Charge")
+                if type(charge) is not int or charge not in range(6):
+                    raise ValueError("invalid Charge")
+                if self.raw["1002/6"][0] <= self.submitted_at:
+                    return
                 stamp, currents = self.sample
                 evidence = (stamp is not None and self.clock() - stamp <= 3
                             and currents and sum(currents) * self.sign > 0)
@@ -282,20 +212,14 @@ class AutoCharge:
                 if self.clock() >= self.deadline:
                     self.cancel("timeout")
                     return
-                if nav == 4 or charge >= 3:
+                if charge >= 3:
                     raise RuntimeError(f"unexpected Status={nav}, Charge={charge}")
-                self.phase = (("docking" if self.mode == "direct" else "navigating"), "docking", "verifying")[charge]
+                self.phase = ("docking", "docking", "verifying")[charge]
                 if charge == 2 and evidence:
                     self.phase = "charging"
             except Exception as exc:
                 self.error = str(exc)
-                if self.mode == "direct":
-                    # Unknown status must not produce an automatic exit command.
-                    self.phase = "unknown"
-                elif self.phase in ("navigating", "docking", "verifying", "retry"):
-                    self.cancel("failed")
-                else:
-                    self.phase = "unknown"
+                self.phase = "unknown"
 
     def status(self):
         stamp, currents = self.sample
@@ -329,58 +253,46 @@ class AutoCharge:
                 return self.status()
             if not self.ready or not self.enabled:
                 raise RuntimeError("auto_charge disabled or unavailable")
+            peer = vars(self.nodes).get("navigation_charge")
+            if peer is not None and peer.busy:
+                raise RuntimeError("navigation_charge owns chassis")
             if action == "cancel":
                 if self.busy:
-                    if self.mode != "direct":
-                        self.estop.clear()
                     self.cancel("cancelled_request")
             elif action == "reset":
                 if args.get("confirm") is not True:
                     raise ValueError("confirm=true required")
-                if (self.phase in ("navigating", "docking", "verifying", "retry")
+                if (self.phase in ("docking", "verifying")
                         or self.nodes._motion_command or self.nodes._active_motion
                         or self.navigation() != 0):
-                    raise RuntimeError("cancel navigation first")
+                    raise RuntimeError("cancel active motion first")
+                if self.estop.is_set() or self.basic().get("HES") != 0:
+                    raise RuntimeError("E-stop active")
                 self.busy, self.phase = True, "unknown"
                 self.read(2, 24, {"Charge": 2})
-                self.estop.clear()
-                if self.mode == "direct":
-                    self.submitted_at = self.clock()
+                self.submitted_at = self.clock()
                 self.phase = "reset_request"
-            elif action in ("start", "dock"):
+            elif action == "dock":
                 if self.busy or self.nodes._motion_command or self.nodes._active_motion:
                     raise RuntimeError("chassis busy")
                 if type(self.sign) is not int or self.sign not in (-1, 1):
                     raise ValueError("calibrate current_sign first")
-                if action == "dock":
-                    if args.get("confirm_at_dock") is not True:
-                        raise ValueError("confirm_at_dock=true required from onsite operator")
-                    if args.keys() - {"_tool_name", "confirm_at_dock", "timeout"}:
-                        raise ValueError("dock does not accept coordinates or retries")
-                    timeout = args.get("timeout", 180)
-                    if type(timeout) is not int or not 5 <= timeout <= 1800:
-                        raise ValueError("timeout")
-                    if self.estop.is_set():
-                        raise RuntimeError("soft E-stop latched")
-                    self.mode, self.retries = "direct", 0
-                else:
-                    self.goal, timeout, self.retries = parameters(args)
-                    self.mode = "navigation"
-                    self.estop.clear()
+                if args.get("confirm_at_dock") is not True:
+                    raise ValueError("confirm_at_dock=true required from onsite operator")
+                if args.keys() - {"_tool_name", "confirm_at_dock", "timeout"}:
+                    raise ValueError("dock does not accept coordinates or retries")
+                timeout = args.get("timeout", 180)
+                if type(timeout) is not int or not 5 <= timeout <= 1800:
+                    raise ValueError("timeout")
+                if self.estop.is_set():
+                    raise RuntimeError("soft E-stop latched")
                 self.deadline = self.clock() + timeout
                 self.attempt, self.raw = 0, {}
                 self.submitted_at = None
                 try:
-                    if self.mode == "direct":
-                        self.submit_direct()
-                    else:
-                        self.submit()
+                    self.submit_direct()
                 except Exception as exc:
-                    self.error = str(exc)
-                    if self.busy:
-                        self.cancel("failed")
-                    else:
-                        self.phase = "failed"
+                    self.error, self.phase = str(exc), "unknown" if self.busy else "failed"
             else:
                 raise ValueError(action)
             return self.status()

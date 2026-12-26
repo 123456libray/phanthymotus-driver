@@ -128,48 +128,29 @@ A canvas or Solution that switched lamps through `device` fails with
 standalone `lights` card. See
 `acceptance/basic-lights.md` for hardware acceptance checks.
 
-### M20 Pro autonomous docking (auto_charge)
+### M20 Pro reflector-relative direct docking (auto_charge)
 
-Pro only, disabled by default. Use a supervised test area with a working
-hardware emergency stop and exclusive external control. Navigation mode also
-requires valid map localization and a surveyed charging point. Verify the firmware returns integer ErrorCode/ErrCode for
-writes, 1007/1 Status=0 for idle, 4 for termination and 1002/6
-BasicStatus.Charge=0/1/2/3 for idle/approach/charging/exit. Confirm BMS
-polarity against an independent meter. Set M20_MODEL_VARIANT=pro and mount
-the edited config.yaml at /work/deep_robotics/lynx_m20/config.yaml (read only).
-Set auto_charge.enabled=true and current_sign=1 for positive charging amps
-or -1 for negative. Keep disabled until these assumptions are validated.
-Stop external planners and remote writers. The chassis guard covers only
-this driver process and cannot arbitrate other controllers.
+Pro only, disabled by default. The onsite operator must position the stationary
+robot at the dock, clear the area, retain emergency stop and release other
+motion controllers. Enable auto_charge and calibrate current_sign only after
+verifying the BMS polarity; configure M20_MODEL_VARIANT=pro. The independent
+local chassis guard also interoperates with navigation_charge if both are installed.
 
-Call auto_charge with a surveyed pose in map metres and yaw in radians, e.g.
-{"action":"start","x":1.2,"y":0.4,"yaw":0,"map_id":0,"gait":"agile_flat","speed":0,"timeout":180,"retries":0}.
-A parameterless start is a lifecycle probe. Use cancel to abort, not stop.
+Use action dock, confirm_at_dock=true and optional timeout. This delegates
+reflector-relative docking to the vendor charging controller (2/24 Charge=1).
+It requires fresh native BasicStatus and idle NavStatus, an awake standing Pro,
+no E-stop, idle charge and manual/navigation usage mode. No map goal, coordinates,
+localization confidence, route planning, automatic retry or fallback is used.
 
-For **direct docking**, an onsite operator must first position the stationary
-robot at the correct dock, verify the area is clear, keep the hardware E-stop
-available and release other motion controllers. Use action dock with
-confirm_at_dock=true and optional timeout. This sends the vendor direct charge
-request (2/24 Charge=1), not a map goal. It requires fresh pushed BasicStatus
-and NavStatus, awake standing PRO, no E-stop, idle navigation and charging,
-manual/navigation mode, and calibrated current polarity. It does not depend on
-map coordinates or confidence. No automatic fallback or retries. The native
-reflector-relative positioning remains the vendor's responsibility. A missing
-acknowledgement or unsafe status remains unknown with the chassis guard held.
-Direct cancellation uses the charge exit operation, never a navigation cancel;
-no blind exit from an ambiguous idle report or E-stop. Hardware acceptance of
-this card is still required; a successful handheld direct docking is not card acceptance.
+Status and /<namespace>/lynx_m20/auto_charge/state report phase, errors, receive
+ages and BMS net current. Charging requires Charge=2 and fresh calibrated net
+charging current; evidence_lost is not a claim that physical charging stopped.
+Cancel/timeout use the charging state machine (no navigation cancellation).
+Unknown state retains ownership; inspect onsite. Reset requires explicit
+confirmation and idle navigation. Never blindly exit after an ambiguous start.
 
-Only explicit goal rejections retry after checking idle, within one total
-timeout in seconds. No blind retries on transport failures. Navigation uses
-1003/1 PointInfo=3 with obstacle avoidance. Every 0.5 s plus RPC time,
-status and /<namespace>/lynx_m20/auto_charge/state expose phase, busy,
-raw reports, errors and receive ages. Only charging indicates Charge=2
-with positive calibrated net current from direct /BATTERY_DATA within 3 s.
-Receive age cannot establish sensor clock integrity. Check for evidence_lost.
-For map navigation, cancel sends 1004/1 before conditional 2/24 Charge=0,
-including on timeout. Direct docking cancels only through the charging state machine.
-Wait for busy=false. Unknown means check the robot and retain exclusive
-control. A confirmed reset (action reset, confirm true) sends Charge=2
-only with navigation idle. Neither acknowledgements nor reset prove docking.
-Low-battery policies, dock discovery and localization are outside this card.
+Prior combined image release.261226.064b5a7 (adea190d) verified direct docking
+and actual charging onsite; 41.9 s to Charge=2, dual charging flags, positive
+net current and SOC increase, with intermittent >3 s battery receive age.
+This split revision has not been deployed. Map navigation charging is outside
+this Card, as are low-battery policy and dock discovery.

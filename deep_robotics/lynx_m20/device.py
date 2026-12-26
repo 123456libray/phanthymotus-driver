@@ -122,6 +122,7 @@ class M20Nodes:
         self.nav_cmd_pub = self.robot.create_publisher(NavCmd, topics.get("nav_cmd", "/NAV_CMD"), 10)
         self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
         self.lock = threading.Lock()
+        self._charge_controller_lock = threading.RLock()
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
@@ -606,16 +607,18 @@ class M20StatePlugin:
 
 
 def chassis_guard(dispatch):
-    """Serialize local writers with the Pro docking session."""
+    """Serialize local writes across either charging Card."""
     def guarded(self, action, args):
-        controller = vars(self.nodes).get("auto_charge")
-        if controller is not None and action == "soft_estop":
-            controller.estop.set()
-        if controller is None or action in ("info", "status", "stopmotion", "soft_estop", "stop"):
+        controllers = [c for key in ("auto_charge", "navigation_charge")
+                       if (c := vars(self.nodes).get(key)) is not None]
+        if action == "soft_estop":
+            for c in controllers:
+                c.estop.set()
+        if not controllers or action in ("info", "status", "stopmotion", "soft_estop", "stop"):
             return dispatch(self, action, args)
-        with controller.lock:
-            if controller.busy:
-                raise RuntimeError("auto_charge owns chassis")
+        with controllers[0].lock:
+            if any(c.busy for c in controllers):
+                raise RuntimeError("charging controller owns chassis")
             return dispatch(self, action, args)
     return guarded
 
