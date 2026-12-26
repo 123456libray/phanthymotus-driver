@@ -893,16 +893,16 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        if nodes.is_pro and config.get("map_building", {}).get("enabled") is True:
+            from mapping import M20MappingPlugin
+            nodes.mapping = M20MappingPlugin(nodes, config["map_building"])
+            plugins.append(nodes.mapping)
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
-        if nodes.is_pro and config.get("map_building", {}).get("enabled") is True:
-            from mapping import M20MappingPlugin
-            nodes.mapping = M20MappingPlugin(nodes, config["map_building"])
-            plugins.append(nodes.mapping)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:
