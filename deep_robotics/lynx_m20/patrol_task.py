@@ -148,6 +148,13 @@ class PatrolTask:
         self.report.update(state="running", reason=None, status=None, error_code=None)
         self.guard()
         _, status, error = self.feedback()
+        # A 1002/7 push can still describe the previous point after 1007/1
+        # confirmed completion. Recheck before handing off, never retry a goal.
+        if i and status in (1, 2, 3, 5) and error == 0:
+            data = self.request(1007)
+            self.record(data)
+            status, error = code(data["Status"]), code(data["ErrorCode"])
+            self.guard()
         if status not in (0, 4) or error not in (0, 0x2300, 0x2302):
             raise ValueError(f"navigation_unavailable: status={status}, code={error}")
         duration, items = self.route[i]
@@ -157,12 +164,9 @@ class PatrolTask:
             raise ValueError("shutdown")
         self.deadline = time.monotonic() + duration
         self.active = True
-        self.sent_at = time.monotonic()
-        ack = self.request(1003, 1, items)
-        self.record(ack)
-        if code(ack["ErrorCode"]) != 0 or code(ack.get("Status", 0)) not in range(6):
-            raise ValueError("goal_rejected")
-        self.seen = code(ack.get("Status", 0)) in (1, 2, 3, 5)
+        self.seen = False
+        self.current["request_id"] = self.nodes.native.submit_patrol_goal(items)
+        self.record({})
 
     def finish(self, state, reason=None):
         if self.active:
@@ -198,9 +202,10 @@ class PatrolTask:
                 if time.monotonic() >= self.deadline:
                     raise ValueError("timeout")
                 self.guard()
-                stamp, status, error = self.feedback()
-                if stamp <= self.sent_at:
-                    return
+                data = self.request(1007)
+                self.record(data)
+                status, error = code(data["Status"]), code(data["ErrorCode"])
+                self.guard()
                 if time.monotonic() >= self.deadline:
                     raise ValueError("timeout")
                 if error not in (0, 0x2300) or status not in range(6):

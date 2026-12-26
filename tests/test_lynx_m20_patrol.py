@@ -34,6 +34,7 @@ def card():
                 "Location": native.location, "PosX": 0.0, "PosY": 0.0, "Yaw": 0.0}})
         return time.monotonic(), {"PatrolDevice": {"Type": kind, "Command": cmd, "Items": items}}
 
+    native.submit_patrol_goal.side_effect = lambda items: request(1003, 1, items) and 42
     native.request.side_effect = request
     native.report.side_effect = report
     return PatrolTask(SimpleNamespace(native=native, check_patrol_motion=Mock()), "test")
@@ -162,3 +163,49 @@ def test_push_cache_does_not_accept_unsupported_protocol_reply():
     assert n.report(1002,6) == (stamp,good)
     n._close_tcp()
     assert n.report(1002,6) == (None,None)
+
+
+def test_patrol_submission_does_not_wait_for_arrival():
+    from basic_server import BasicServerClient, decode_frame
+    client = BasicServerClient({})
+    client._tcp = Mock()
+    mid = client.submit_patrol_goal({"Value": 0})
+    client._tcp.recv.assert_not_called()
+    client._tcp.sendall.assert_called_once()
+    sent, payload = decode_frame(client._tcp.sendall.call_args.args[0])
+    assert sent == mid and payload["PatrolDevice"]["Type"] == 1003
+
+
+def test_poll_failure_cancels_without_retry(card):
+    n = card.nodes.native
+    card.dispatch("start", ARGS)
+    original = n.request.side_effect
+
+    def request(kind, cmd, items=None):
+        if kind == 1007:
+            raise TimeoutError("status timeout")
+        return original(kind, cmd, items)
+
+    n.request.side_effect = request
+    card.tick()
+    assert card.report["state"] == "failed"
+    assert [k for k, _, _ in n.calls] == [1003, 1004]
+
+
+def test_handoff_with_delayed_push(card):
+    n = card.nodes.native
+    card.dispatch("start", ARGS)
+    n.feedback = dict(Status=3, ErrorCode=0)
+    card.tick()
+    original = n.request.side_effect
+
+    def request(kind, cmd, items=None):
+        if kind == 1007:
+            return {"PatrolDevice": {"Type": kind, "Command": cmd,
+                    "Items": dict(Status=0, ErrorCode=0x2300, Value=0)}}
+        return original(kind, cmd, items)
+
+    n.request.side_effect = request
+    card.tick()
+    assert card.report["state"] == "running" and card.report["index"] == 1
+    assert n.submit_patrol_goal.call_count == 2

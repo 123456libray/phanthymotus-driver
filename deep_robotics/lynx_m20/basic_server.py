@@ -127,6 +127,16 @@ class BasicServerClient:
         with self._state_lock:
             return self._report_received_at.get(key), self._pushed_reports.get(key)
 
+    def submit_patrol_goal(self, items: dict) -> int:
+        """1003/1 may reply only at termination. Never retry or wait for it here."""
+        if not self.enabled:
+            raise ConnectionError("basic_server disabled")
+        with self._tcp_lock:
+            self._connect_tcp()
+            mid = self._next_id()
+            self._tcp.sendall(encode_frame(mid, 1003, 1, items))
+            return mid
+
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
             return {"state": "disabled"}
