@@ -15,6 +15,13 @@ basic_server:
   udp_port: 30000
   tcp_port: 30001
   timeout: 1.5
+# Disabled by default; opt in only after NOS credential provisioning.
+map_building:
+  enabled: false
+  host: "10.21.31.106"
+  user: "user"
+  identity_file: "/run/secrets/m20-nos-key"
+  known_hosts: "/run/secrets/m20-nos-known-hosts"
 battery:
   enabled: true
   stale_after_s: 3.0

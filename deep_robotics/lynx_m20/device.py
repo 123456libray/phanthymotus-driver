@@ -867,6 +867,14 @@ class M20ProNavigationPlugin:
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
+        mapping = getattr(self.nodes, "mapping", None)
+        if mapping is not None and action in ("goal", "localize"):
+            with mapping.lock:
+                mapping.require_navigation_idle()
+                return self._dispatch(action, args)
+        return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
         if action == "cancel": return self.nodes.native.request(1004, 1)
@@ -891,6 +899,10 @@ def build_plugins(config, namespace, ros2):
             battery = M20BatteryPlugin(nodes, config, namespace)
             battery.prepare_publisher()
             plugins.append(battery)
+        if nodes.is_pro and config.get("map_building", {}).get("enabled") is True:
+            from mapping import M20MappingPlugin
+            nodes.mapping = M20MappingPlugin(nodes, config["map_building"])
+            plugins.append(nodes.mapping)
         nodes.core.start()
         ros2.executor_robot.add_node(nodes.robot)
     except BaseException:

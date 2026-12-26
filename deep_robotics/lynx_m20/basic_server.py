@@ -92,6 +92,8 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._report_received_at = {}
+        self._pushed_reports = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -109,6 +111,21 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            items = body.get("Items")
+            # 1002/6 and 1002/7 are device pushes. Explicit requests on some
+            # firmware return 57347; those error replies must never refresh
+            # the last genuine state report.
+            if isinstance(items, dict) and ((key == "1002:6" and isinstance(items.get("BasicStatus"), dict))
+                    or (key == "1002:7" and isinstance(items.get("NavStatus"), dict)
+                        and isinstance(items.get("LocationStatus"), dict))):
+                self._pushed_reports[key] = payload
+                self._report_received_at[key] = time.monotonic()
+
+    def report(self, message_type: int, command: int):
+        """Return genuine status push and monotonic reception time atomically."""
+        key = f"{message_type}:{command}"
+        with self._state_lock:
+            return self._report_received_at.get(key), self._pushed_reports.get(key)
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -162,6 +179,9 @@ class BasicServerClient:
                 except OSError: pass
                 self._tcp = None
             self._decoder = StreamDecoder()
+            with self._state_lock:
+                self._report_received_at.clear()
+                self._pushed_reports.clear()
 
     def _close_udp(self):
         with self._udp_lock:
