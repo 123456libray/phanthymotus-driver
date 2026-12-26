@@ -141,3 +141,13 @@ x/y 单位米，yaw 弧度。默认任务点 1、平地 agile_flat、正常速�
 status 和 /<namespace>/lynx_m20/patrol_task/state 返回零基 index、state、原始 status/error_code、results、reason。无航点 start 仅连接状态流。pause 取消并核实停止，resume 从当前点重新计时下发，cancel 终止。stop_unconfirmed=true 时禁止重启，需现场确认安全并重试 cancel。
 
 独立调用 1002/6、1007/2 和 1003/1、1007/1、1004/1，不调用其他卡。先观察执行态再接受完成，短距离可能错过执行态而超时。250 ms 为轮询间隔，网络阻塞会延长响应。异常时尝试取消，不能替代硬急停。进程内互斥不覆盖外部控制端。实机待核验 BasicStatus、定位、任务应答时序、暂停重发与制动。
+
+#### Patrol real-machine protocol compatibility
+
+M20 Pro firmware returned ErrorCode 57347 for a direct 1002/6 status query.
+The patrol controller therefore uses fresh, timestamped 1002/6 BasicStatus and
+1002/7 NavStatus/LocationStatus pushes for admission, progress and stop
+confirmation. An unsupported query response does not refresh the genuine push
+cache; disconnect invalidates it. Navigation remains blocked on stale reports,
+invalid localization, E-stop, charging, non-navigation mode, or prior nonzero
+navigation error. Patrol accepts task or transition points, not charging points.

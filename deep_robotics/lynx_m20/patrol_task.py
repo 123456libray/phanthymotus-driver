@@ -8,7 +8,7 @@ import time
 from common.vendor_runtime import action_schema, tool
 
 GAIT = {"agile_flat": 0x3002, "agile_stairs": 0x3003}
-OPTIONS = {"point_type": [1, 0, 3], "gait": list(GAIT), "speed": [0, 1, 2],
+OPTIONS = {"point_type": [1, 0], "gait": list(GAIT), "speed": [0, 1, 2],
            "manner": [0, 1], "obs_mode": [0, 1], "nav_mode": [1, 0]}
 FIELDS = {k: {"type": "number"} for k in ("x", "y", "yaw")}
 FIELDS["timeout"] = {"type": "number", "exclusiveMinimum": 0, "default": 120}
@@ -53,6 +53,7 @@ class PatrolTask:
         self.publisher = None
         self.interrupt = threading.Event()
         self.active = False
+        self.sent_at = None
         self.report = dict(state="idle", index=None, results=[], reason=None)
 
     def get_tool(self):
@@ -94,26 +95,45 @@ class PatrolTask:
                 self.report["publish_error"] = str(exc)
 
     def request(self, kind, cmd=1, items=None):
-        return self.nodes.native.request(kind, cmd, items)["PatrolDevice"]["Items"]
+        body = self.nodes.native.request(kind, cmd, items)["PatrolDevice"]
+        if (body["Type"], body["Command"]) != (kind, cmd) or not isinstance(body["Items"], dict):
+            raise ValueError("invalid_native_reply")
+        return body["Items"]
+
+    def pushed(self, command):
+        stamp, payload = self.nodes.native.report(1002, command)
+        if stamp is None or not 0 <= time.monotonic() - stamp <= 3:
+            raise ValueError(f"stale_native_push_1002_{command}")
+        body = payload["PatrolDevice"]
+        if (body["Type"], body["Command"]) != (1002, command) or not isinstance(body["Items"], dict):
+            raise ValueError("invalid_native_push")
+        return stamp, body["Items"]
 
     def guard(self):
         if self.interrupt.is_set():
             raise ValueError("soft_estop")
-        basic = self.request(1002, 6)
-        basic = basic.get("BasicStatus", basic)
+        _, items = self.pushed(6)
+        basic = items["BasicStatus"]
         if code(basic["HES"]) != 0:
             raise ValueError("hard_estop")
         if code(basic["ControlUsageMode"]) != 1:
             raise ValueError("navigation_mode_required")
-        pose = self.request(1007, 2)
-        if code(pose.get("ErrorCode", 0)) or code(pose["Location"]):
+        if (basic.get("Version") != "PRO" or code(basic["MotionState"]) != 17
+                or code(basic["Charge"]) != 0 or code(basic["Sleep"]) != 0):
+            raise ValueError("awake_standing_pro_required")
+        _, items = self.pushed(7)
+        pose = items["LocationStatus"]
+        if code(pose.get("ErrorCode", 0)) or code(pose["Location"]) or any(
+                type(pose.get(k)) not in (int, float) or not math.isfinite(pose[k])
+                for k in ("PosX", "PosY", "Yaw")):
             raise ValueError("localization")
         self.nodes.check_patrol_motion()
 
     def feedback(self):
-        data = self.request(1007)
+        stamp, items = self.pushed(7)
+        data = items["NavStatus"]
         self.record(data)
-        return code(data["Status"]), code(data["ErrorCode"])
+        return stamp, code(data["Status"]), code(data["ErrorCode"])
 
     def record(self, data):
         self.report.update(status=data.get("Status"), error_code=data.get("ErrorCode"))
@@ -127,9 +147,9 @@ class PatrolTask:
         self.current.update(state="running", reason=None)
         self.report.update(state="running", reason=None, status=None, error_code=None)
         self.guard()
-        status, error = self.feedback()
+        _, status, error = self.feedback()
         if status not in (0, 4) or error not in (0, 0x2300, 0x2302):
-            raise ValueError("navigation_unavailable")
+            raise ValueError(f"navigation_unavailable: status={status}, code={error}")
         duration, items = self.route[i]
         if self.interrupt.is_set():
             raise ValueError("soft_estop")
@@ -137,6 +157,7 @@ class PatrolTask:
             raise ValueError("shutdown")
         self.deadline = time.monotonic() + duration
         self.active = True
+        self.sent_at = time.monotonic()
         ack = self.request(1003, 1, items)
         self.record(ack)
         if code(ack["ErrorCode"]) != 0 or code(ack.get("Status", 0)) not in range(6):
@@ -146,14 +167,22 @@ class PatrolTask:
     def finish(self, state, reason=None):
         if self.active:
             try:
+                cancel_at = time.monotonic()
                 reply = self.request(1004)
                 self.report["cancel_code"] = reply.get("ErrorCode")
                 if code(reply["ErrorCode"]) != 0:
                     raise ValueError("cancel_rejected")
-                data = self.request(1007)
-                if code(data["Status"]) not in (0, 4) or code(data["ErrorCode"]) not in (0, 0x2302):
-                    raise ValueError("still_active")
-                self.active = False
+                deadline = time.monotonic() + 3.0
+                while True:
+                    stamp, items = self.pushed(7)
+                    data = items["NavStatus"]
+                    if (stamp > cancel_at and code(data["Status"]) in (0, 4)
+                            and code(data["ErrorCode"]) in (0, 0x2302)):
+                        self.active = False
+                        break
+                    if time.monotonic() >= deadline:
+                        raise ValueError("still_active_or_stale_cancel")
+                    time.sleep(0.1)
             except Exception as exc:
                 state = "failed"
                 reason = f"{reason or state}: cancel_unconfirmed ({exc})"
@@ -169,7 +198,9 @@ class PatrolTask:
                 if time.monotonic() >= self.deadline:
                     raise ValueError("timeout")
                 self.guard()
-                status, error = self.feedback()
+                stamp, status, error = self.feedback()
+                if stamp <= self.sent_at:
+                    return
                 if time.monotonic() >= self.deadline:
                     raise ValueError("timeout")
                 if error not in (0, 0x2300) or status not in range(6):

@@ -1,4 +1,5 @@
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,14 +9,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deep_robotics/lynx
 from patrol_task import PatrolTask
 
 P = dict(x=1, y=2, yaw=0)
-ARGS = dict(waypoints=[P, dict(P, point_type=3)])
+ARGS = dict(waypoints=[P, dict(P, point_type=0)])
 
 
 @pytest.fixture
 def card():
     native = Mock()
     native.feedback = dict(Status=0, ErrorCode=0, Value=0)
-    native.basic = dict(HES=0, ControlUsageMode=1)
+    native.basic = dict(HES=0, ControlUsageMode=1, Version="PRO", MotionState=17, Charge=0, Sleep=0)
     native.location = 0
     native.calls = []
 
@@ -25,9 +26,16 @@ def card():
             native.feedback = dict(Status=0, ErrorCode=0)
         data = {(1002, 6): native.basic, (1007, 2): dict(Location=native.location),
                 (1007, 1): native.feedback}.get((kind, cmd), dict(ErrorCode=0))
-        return {"PatrolDevice": {"Items": data}}
+        return {"PatrolDevice": {"Type": kind, "Command": cmd, "Items": data}}
+
+    def report(kind, cmd):
+        items = ({"BasicStatus": native.basic} if cmd == 6 else {
+            "NavStatus": native.feedback, "LocationStatus": {
+                "Location": native.location, "PosX": 0.0, "PosY": 0.0, "Yaw": 0.0}})
+        return time.monotonic(), {"PatrolDevice": {"Type": kind, "Command": cmd, "Items": items}}
 
     native.request.side_effect = request
+    native.report.side_effect = report
     return PatrolTask(SimpleNamespace(native=native, check_patrol_motion=Mock()), "test")
 
 
@@ -43,7 +51,7 @@ def test_sequence(card):
         n.feedback = dict(Status=4, ErrorCode=0x2300)
         card.tick()
     assert card.dispatch("status", {})["state"] == "completed"
-    assert [p["PointInfo"] for k, _, p in n.calls if k == 1003] == [1, 3]
+    assert [p["PointInfo"] for k, _, p in n.calls if k == 1003] == [1, 0]
 
 
 @pytest.mark.parametrize("fault", ["estop", "mode", "location", "failure", "timeout"])
@@ -107,3 +115,50 @@ def test_shutdown_cancels(card):
     card.dispatch("start", ARGS)
     card.stop()
     assert card.dispatch("status", {})["state"] == "cancelled"
+
+def test_real_push_and_no_unsupported_query(card):
+    n = card.nodes.native
+    assert card.dispatch("start", ARGS)["state"] == "running"
+    assert [k for k, _, _ in n.calls] == [1003]
+
+
+def test_missing_stale_push_fails_closed(card):
+    n = card.nodes.native
+    n.report.side_effect = lambda typ, cmd: (None, None)
+    assert card.dispatch("start", ARGS)["state"] == "failed"
+    assert not n.calls
+
+
+def test_native_historical_error_is_not_ignored(card):
+    n = card.nodes.native
+    n.feedback = dict(Status=0, ErrorCode=41747, Value=0)
+    result = card.dispatch("start", ARGS)
+    assert result["state"] == "failed" and "41747" in result["reason"]
+    assert not n.calls
+
+
+def test_on_dock_blocks_navigation(card):
+    n = card.nodes.native
+    n.basic["Charge"] = 2
+    assert card.dispatch("start", ARGS)["state"] == "failed"
+    assert not n.calls
+
+
+def test_charge_point_not_patrol(card):
+    with pytest.raises(ValueError):
+        card.dispatch("start", {"waypoints":[dict(P, point_type=3)]})
+    assert not card.nodes.native.calls
+
+
+def test_push_cache_does_not_accept_unsupported_protocol_reply():
+    from basic_server import BasicServerClient
+    n = BasicServerClient({})
+    good = {"PatrolDevice": {"Type":1002,"Command":6,"Items":{"BasicStatus":{"HES":0}}}}
+    bad = {"PatrolDevice": {"Type":1002,"Command":6,"Items":{"ErrorCode":57347}}}
+    n._remember(good)
+    stamp, data = n.report(1002,6)
+    assert stamp is not None and data == good
+    n._remember(bad)
+    assert n.report(1002,6) == (stamp,good)
+    n._close_tcp()
+    assert n.report(1002,6) == (None,None)
