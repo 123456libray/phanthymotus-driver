@@ -92,6 +92,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._report_received_at = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -109,6 +110,13 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            self._report_received_at[key] = time.monotonic()
+
+    def report(self, message_type: int, command: int):
+        """Return the cached push and its actual monotonic receive time, atomically."""
+        key = f"{message_type}:{command}"
+        with self._state_lock:
+            return self._report_received_at.get(key), self.latest.get(key)
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -162,6 +170,8 @@ class BasicServerClient:
                 except OSError: pass
                 self._tcp = None
             self._decoder = StreamDecoder()
+            with self._state_lock:
+                self._report_received_at.clear()
 
     def _close_udp(self):
         with self._udp_lock:
