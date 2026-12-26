@@ -122,6 +122,7 @@ class M20Nodes:
         self.nav_cmd_pub = self.robot.create_publisher(NavCmd, topics.get("nav_cmd", "/NAV_CMD"), 10)
         self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
         self.lock = threading.Lock()
+        self._charge_controller_lock = threading.RLock()
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
@@ -605,6 +606,23 @@ class M20StatePlugin:
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
 
 
+def chassis_guard(dispatch):
+    """Serialize local writes across either charging Card."""
+    def guarded(self, action, args):
+        controllers = [c for key in ("auto_charge", "navigation_charge")
+                       if (c := vars(self.nodes).get(key)) is not None]
+        if action == "soft_estop":
+            for c in controllers:
+                c.estop.set()
+        if not controllers or action in ("info", "status", "stopmotion", "soft_estop", "stop"):
+            return dispatch(self, action, args)
+        with controllers[0].lock:
+            if any(c.busy for c in controllers):
+                raise RuntimeError("charging controller owns chassis")
+            return dispatch(self, action, args)
+    return guarded
+
+
 class M20MotionPlugin:
     ACTIONS = {
         "stand": (["transport"], "起立；原生协议自动推进状态机，ROS 2 按 1→17 推进"),
@@ -640,6 +658,7 @@ class M20MotionPlugin:
     }))
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
+    @chassis_guard
     def dispatch(self, action, args):
         try:
             return self._dispatch(action, args)
@@ -723,6 +742,7 @@ class M20ChargePlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @chassis_guard
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -843,6 +863,7 @@ class M20DevicePlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @chassis_guard
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -866,6 +887,7 @@ class M20ProNavigationPlugin:
         ))
     def start(self): pass
     def stop(self): pass
+    @chassis_guard
     def dispatch(self, action, args):
         if action in ("start", "info"): return {"state": "ready"}
         if action == "stop": return {"state": "idle"}
@@ -885,6 +907,12 @@ def build_plugins(config, namespace, ros2):
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes), M20LightsPlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     try:
+        if nodes.is_pro:
+            from deep_robotics.lynx_m20.navigation_charge import NavigationCharge
+
+            nodes.navigation_charge = NavigationCharge(nodes, config.get("navigation_charge", {}), namespace)
+            nodes.navigation_charge.prepare_publisher()
+            plugins.append(nodes.navigation_charge)
         if config.get("battery", {}).get("enabled", True) is True:
             from deep_robotics.lynx_m20.battery_plugin import M20BatteryPlugin
 
